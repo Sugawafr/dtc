@@ -24,13 +24,30 @@ def password_ok(value, stored):
     salt, digest = stored.split(":", 1)
     return secrets.compare_digest(password_hash(value, bytes.fromhex(salt)).split(":", 1)[1], digest)
 
+RECORDS_SCHEMA = """CREATE TABLE IF NOT EXISTS records (id INTEGER PRIMARY KEY, type TEXT NOT NULL CHECK(type IN ('dtc','incident','other')), code TEXT NOT NULL, description TEXT NOT NULL, model TEXT NOT NULL DEFAULT '', vehicle_year TEXT NOT NULL DEFAULT '', system TEXT NOT NULL DEFAULT '', solution TEXT NOT NULL, checklist TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE(type, code));"""
+
+def migrate_record_types(c):
+    c.execute("BEGIN IMMEDIATE")
+    schema = c.execute("SELECT sql FROM sqlite_master WHERE name='records'").fetchone()[0]
+    if "'other'" not in schema:
+        c.execute("ALTER TABLE records RENAME TO records_legacy")
+        c.execute(RECORDS_SCHEMA)
+        c.execute("INSERT INTO records SELECT * FROM records_legacy")
+        c.execute("DROP TABLE records_legacy")
+        c.execute("CREATE INDEX idx_records_type_system ON records(type, system)")
+    c.execute("""
+        UPDATE OR IGNORE records SET type='other' WHERE type='incident'
+        AND lower(trim(replace(replace(code, 'é', 'e'), 'É', 'E'))) =
+            'programmation telecommande fiesta'
+    """)
+
 def setup():
     UPLOADS.mkdir(exist_ok=True)
     with db() as c:
-        c.executescript("""
+        c.executescript(f"""
         CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, email TEXT UNIQUE NOT NULL, password TEXT NOT NULL, is_admin INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id INTEGER NOT NULL, expires_at INTEGER NOT NULL);
-        CREATE TABLE IF NOT EXISTS records (id INTEGER PRIMARY KEY, type TEXT NOT NULL CHECK(type IN ('dtc','incident')), code TEXT NOT NULL, description TEXT NOT NULL, model TEXT NOT NULL DEFAULT '', vehicle_year TEXT NOT NULL DEFAULT '', system TEXT NOT NULL DEFAULT '', solution TEXT NOT NULL, checklist TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE(type, code));
+        {RECORDS_SCHEMA}
         CREATE TABLE IF NOT EXISTS favorites (user_id INTEGER NOT NULL, record_id INTEGER NOT NULL, PRIMARY KEY(user_id,record_id));
         CREATE TABLE IF NOT EXISTS history (id INTEGER PRIMARY KEY, record_id INTEGER NOT NULL, user_id INTEGER, action TEXT NOT NULL, details TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS attachments (id INTEGER PRIMARY KEY, record_id INTEGER NOT NULL, path TEXT NOT NULL, filename TEXT NOT NULL, created_at INTEGER NOT NULL);
@@ -39,6 +56,7 @@ def setup():
         CREATE INDEX IF NOT EXISTS idx_records_type_system ON records(type, system);
         CREATE INDEX IF NOT EXISTS idx_history_record_time ON history(record_id, created_at DESC);
         """)
+        migrate_record_types(c)
         if not c.execute("SELECT 1 FROM vag_updates LIMIT 1").fetchone():
             now=int(time.time())
             c.executemany("INSERT INTO vag_updates(code,module,vehicle,reference,created_at,updated_at) VALUES(?,?,?,?,?,?)", [("1F69CE","SOBDM","Explorer","",now,now),("37D6","PCM","Connect","26-2076",now,now),("2K4R","GWM","Connect","26-2336",now,now)])
@@ -118,7 +136,7 @@ class Handler(SimpleHTTPRequestHandler):
 
     def save_record(self, data, user_id, record_id=None):
         kind = data.get("type", "dtc")
-        if kind not in ("dtc", "incident"): raise ValueError("Type de référence invalide.")
+        if kind not in ("dtc", "incident", "other"): raise ValueError("Type de référence invalide.")
         code = str(data.get("code", "")).strip()
         if kind == "dtc": code = code.upper()
         description = str(data.get("description", "")).strip()
